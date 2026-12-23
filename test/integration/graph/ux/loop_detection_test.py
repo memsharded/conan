@@ -1,5 +1,7 @@
 import textwrap
 
+import pytest
+
 from conan.test.utils.tools import TestClient, GenConanfile
 
 
@@ -84,3 +86,86 @@ def test_build_require_undetected_loop():
     c.run("install app")
     # It doesn't hang, and it sees correctly just 1 dependency
     assert "NUM DEPS: 1" in c.out
+
+
+@pytest.mark.parametrize("header", [False, True])
+def test_install_order_recipe_cycle_from_distinct_configurations(header):
+    if not header:
+        z3 = (GenConanfile("z3", "1.0").with_package_type("static-library")
+              .with_settings("os", "arch", "compiler", "build_type"))
+    else:
+        z3 = GenConanfile("z3", "1.0").with_package_type("header-library")
+    c = TestClient()
+    c.save({
+        "clang-hybrid/conanfile.py": GenConanfile("clang-hybrid", "1.0")
+        .with_package_type("application").with_settings("os", "arch", "compiler", "build_type")
+        .with_requires("z3/1.0"),
+        "z3/conanfile.py": z3,
+        "app/conanfile.py": GenConanfile("app", "1.0")
+        .with_package_type("application").with_settings("os", "arch", "compiler", "build_type")
+        .with_requires("z3/1.0"),
+        "profile_host": "[settings]\nos=Linux\narch=x86_64\ncompiler=clang\n"
+                        f"compiler.version=22\n"
+                        "compiler.libcxx=libstdc++11\nbuild_type=Release\n\n"
+                        "[tool_requires]\n*: clang-hybrid/1.0"
+    })
+    c.run("export z3")
+    c.run("export clang-hybrid")
+    c.run("export app")
+    args = "--requires=app/1.0 -pr:h=profile_host --build=missing -nr"
+    # c.run(f"graph info {args} --format=html", redirect_stdout="file.html")
+    #c.open("file.html")
+    c.run(f"graph build-order {args} --order-by=configuration --format=json")
+    print(c.out)
+    c.run(f"install {args}")
+
+
+@pytest.mark.parametrize("header", [False, True])
+def test_install_order_recipe_cycle_from_distinct_configurations2(header):
+    z3 = textwrap.dedent("""
+        from conan import ConanFile
+        class Z3(ConanFile):
+            name = "z3"
+            version = "1.0"
+            options = {{"useb": [True, False]}}
+            default_options = {{"useb": False}}
+            {info}
+            def requirements(self):
+                if self.options.useb:
+                    self.requires("libb/1.0")
+        """)
+    if header:
+        z3 = z3.format(info='package_type = "header-library"\n'
+                            '    implements = ["auto_header_only"]\n')
+    else:
+        z3 = z3.format(info='settings = "os", "arch", "compiler", "build_type"')
+    app = textwrap.dedent("""
+        from conan import ConanFile
+        class App(ConanFile):
+            name = "app"
+            version = "1.0"
+
+            def build_requirements(self):
+                self.tool_requires("z3/1.0", run=False, options={"useb": False})
+                self.tool_requires("z3/1.0", run=False, options={"useb": True})
+        """)
+    c = TestClient()
+    c.save({
+        "liba/conanfile.py": GenConanfile("liba", "1.0"),
+        "libb/conanfile.py": GenConanfile("libb", "1.0").with_requires("liba/1.0"),
+        "z3/conanfile.py": z3,
+        "app/conanfile.py": app,
+        "profile_host": "[settings]\nos=Linux\narch=x86_64\ncompiler=clang\n"
+                        f"compiler.version=22\n"
+                        "compiler.libcxx=libstdc++11\nbuild_type=Release\n\n"
+    })
+    c.run("export liba")
+    c.run("export libb")
+    c.run("export z3")
+    c.run("export app")
+    args = "--requires=app/1.0 -pr:h=profile_host --build=missing -nr"
+    c.run(f"graph info {args} --format=html", redirect_stdout="file.html")
+    c.open("file.html")
+    c.run(f"graph build-order {args} --order-by=configuration --format=json")
+    print(c.out)
+    c.run(f"install {args}")

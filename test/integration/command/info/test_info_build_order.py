@@ -16,6 +16,7 @@ def test_info_build_order():
     c.run("export dep --name=dep --version=0.1")
     c.run("export pkg --name=pkg --version=0.1")
     c.run("graph build-order consumer --build=missing --format=json")
+    print(c.stdout)
     bo_json = json.loads(c.stdout)
 
     result = [

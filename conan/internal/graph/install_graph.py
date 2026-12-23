@@ -131,23 +131,16 @@ class _InstallPackageReference:
         self._info = value
 
     @staticmethod
-    def create(node):
+    def create(nodes):
         result = _InstallPackageReference()
+        node = nodes[0]
         result.ref = node.ref
         result.package_id = node.pref.package_id
         result.prev = node.pref.revision
         result.binary = node.binary
         result.context = node.context
-        result.nodes.append(node)
+        result.nodes = nodes
         return result
-
-    def add(self, node):
-        assert self.package_id == node.package_id
-        assert self.binary == node.binary, f"Binary for {node}: {self.binary}!={node.binary}"
-        assert self.prev == node.prev
-        # The context might vary, but if same package_id, all fine
-        # assert self.context == node.context
-        self.nodes.append(node)
 
     def _build_args(self):
         if self.binary not in (BINARY_BUILD, BINARY_EDITABLE_BUILD):
@@ -225,11 +218,13 @@ class _InstallRecipeReference:
         return self._node
 
     @staticmethod
-    def create(node):
+    def create(nodes, depends):
         result = _InstallRecipeReference()
+        node = nodes[0]
         result._node = node
         result.ref = node.ref
-        result.add(node)
+        result.packages = {node.package_id: _InstallPackageReference.create(nodes)}
+        result.depends = depends
         return result
 
     def merge(self, other):
@@ -246,21 +241,6 @@ class _InstallRecipeReference:
                 for f in other_pkg.filenames:
                     if f not in existing.filenames:
                         existing.filenames.append(f)
-
-    def add(self, node):
-        install_pkg_ref = self.packages.get(node.package_id)
-        if install_pkg_ref is not None:
-            install_pkg_ref.add(node)
-        else:
-            install_pkg_ref = _InstallPackageReference.create(node)
-            self.packages[node.package_id] = install_pkg_ref
-
-        for dep in node.edges:
-            if dep.dst.binary != BINARY_SKIP:
-                if dep.dst.ref == node.ref:  # If the node is itself, then it is internal dep
-                    install_pkg_ref.depends.append(dep.dst.pref.package_id)
-                elif dep.dst.ref not in self.depends:
-                    self.depends.append(dep.dst.ref)
 
     def _install_order(self):
         # TODO: Repeated, refactor
@@ -285,7 +265,7 @@ class _InstallRecipeReference:
 
     def serialize(self):
         return {"ref": self.ref.repr_notime(),
-                "depends": [ref.repr_notime() for ref in self.depends],
+                "depends": [ref[0].repr_notime() for ref in self.depends],
                 "packages": [[v.serialize() for v in level] for level in self._install_order()]
                 }
 
@@ -370,31 +350,17 @@ class _InstallConfiguration:
         self._info = value
 
     @staticmethod
-    def create(node):
+    def create(nodes, depends):
         result = _InstallConfiguration()
+        node = nodes[0]
         result.ref = node.ref
         result.package_id = node.pref.package_id
         result.prev = node.pref.revision
         result.binary = node.binary
         result.context = node.context
-
-        result.nodes.append(node)
-        for dep in node.edges:
-            if dep.dst.binary != BINARY_SKIP and dep.dst.pref not in result.depends:
-                result.depends.append(dep.dst.pref)
+        result.nodes = nodes
+        result.depends = depends
         return result
-
-    def add(self, node):
-        assert self.package_id == node.package_id, f"{self.pref}!={node.pref}"
-        assert self.binary == node.binary, f"Binary for {node}: {self.binary}!={node.binary}"
-        assert self.prev == node.prev
-        # The context might vary, but if same package_id, all fine
-        # assert self.context == node.context
-        self.nodes.append(node)
-
-        for edge in node.edges:
-            if edge.dst.binary != BINARY_SKIP and edge.dst.pref not in self.depends:
-                self.depends.append(edge.dst.pref)
 
     def _build_args(self):
         if self.binary not in (BINARY_BUILD, BINARY_EDITABLE_BUILD):
@@ -542,17 +508,39 @@ class InstallGraph:
         return result
 
     def _initialize_deps_graph(self, deps_graph):
+        dedup_nodes = {}
         for node in deps_graph.ordered_iterate():
             if node.recipe in (RECIPE_CONSUMER, RECIPE_VIRTUAL) \
                     or node.binary in (BINARY_SKIP, BINARY_PLATFORM):
                 continue
 
-            key = node.ref if self._order == "recipe" else node.pref
-            existing = self._nodes.get(key)
-            if existing is None:
-                self._nodes[key] = self._node_cls.create(node)
-            else:
-                existing.add(node)
+            # All depends must already exist in dedup_nodes, as it is an ordered iterate
+            depends = [e.dst for e in node.edges
+                       if e.dst.binary not in (BINARY_SKIP, BINARY_PLATFORM)]
+            node_deps = [d.pref for d in depends]
+            for dep in depends:
+                dedup_node = dedup_nodes[dep.pref]["nodes"][0]
+                dedup_node_depends = dedup_nodes[dep.pref]["depends"]
+                if dep is not dedup_node:
+                    node_deps.extend(e.dst.pref for e in dep.edges
+                                     if e.dst.binary not in (BINARY_SKIP, BINARY_PLATFORM)
+                                     and e.dst.pref not in dedup_node_depends)
+            node_deps = list(dict.fromkeys(node_deps))  # Avoid repetitions
+
+            dedup_node = dedup_nodes.setdefault(node.pref, {"nodes": [], "depends": node_deps})
+            dedup_node["nodes"].append(node)
+
+        if self._order == "configuration":
+            self._nodes = {pref: _InstallConfiguration.create(d["nodes"], d["depends"])
+                           for pref, d in dedup_nodes.items()}
+            return
+
+        assert self._order == "recipe"
+        # we need to convert to recipe order
+        for pref, d in dedup_nodes.items():
+            depends = [(p.ref, p.package_id) for p in d["depends"]]
+            self._nodes[(pref.ref, pref.package_id)] = _InstallRecipeReference.create(d["nodes"],
+                                                                                      depends)
 
     def reduce(self):
         result = {}
