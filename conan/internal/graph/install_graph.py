@@ -265,7 +265,11 @@ class _InstallRecipeReference:
 
     def serialize(self):
         return {"ref": self.ref.repr_notime(),
-                "depends": [ref[0].repr_notime() for ref in self.depends],
+                # "depends" is kept only for users reading the legacy format, it is not loaded
+                "depends": [ref.repr_notime() for ref, _ in self.depends],
+                # Each dependency is (recipe_reference, (package_id,))
+                "depends_on": [[ref.repr_notime(), [package_id]]
+                               for ref, package_id in self.depends],
                 "packages": [[v.serialize() for v in level] for level in self._install_order()]
                 }
 
@@ -273,8 +277,8 @@ class _InstallRecipeReference:
     def deserialize(data, filename):
         result = _InstallRecipeReference()
         result.ref = RecipeReference.loads(data["ref"])
-        for d in data["depends"]:
-            result.depends.append(RecipeReference.loads(d))
+        for ref, (package_id,) in data["depends_on"]:
+            result.depends.append((RecipeReference.loads(ref), package_id))
         for level in data["packages"]:
             for p in level:
                 install_node = _InstallPackageReference.deserialize(p, filename, result.ref)
